@@ -412,6 +412,8 @@ _VALID_API_MODES = {
     # Signed-in Claude Code subscription runtime. Like codex_app_server, this
     # delegates the complete turn to a local CLI while Hermes owns the run.
     "claude_code",
+    # Signed-in Google Antigravity CLI (``agy``), the same shape again.
+    "antigravity_cli",
 }
 
 
@@ -1839,6 +1841,19 @@ def resolve_runtime_provider(
             "base_url": "claude-code://local",
             "api_key": "claude-cli-subscription-auth",
             "source": "claude-cli-subscription",
+            "requested_provider": requested_provider,
+        }
+
+    # Gemini on the Google Antigravity subscription: the ``agy`` CLI owns
+    # Google OAuth and the quota; no Google API key or Cloud project enters
+    # Hermes or the child (agent.antigravity_runtime).
+    if requested_provider in {"antigravity", "google-antigravity", "agy"}:
+        return {
+            "provider": "antigravity",
+            "api_mode": "antigravity_cli",
+            "base_url": "antigravity://local",
+            "api_key": "antigravity-cli-subscription-auth",
+            "source": "antigravity-cli-subscription",
             "requested_provider": requested_provider,
         }
 

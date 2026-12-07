@@ -698,6 +698,7 @@ def init_agent(
         "bedrock_converse",
         "codex_app_server",
         "claude_code",
+        "antigravity_cli",
     }:
         agent.api_mode = api_mode
     elif agent.provider == "openai-codex":

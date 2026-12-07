@@ -3345,6 +3345,17 @@ class AIAgent:
                         "Failed to interrupt Claude Code turn",
                         exc_info=True,
                     )
+        if getattr(self, "api_mode", None) == "antigravity_cli":
+            _agy_turn = getattr(self, "_antigravity_turn", None)
+            _request_interrupt = getattr(_agy_turn, "request_interrupt", None)
+            if callable(_request_interrupt):
+                try:
+                    _request_interrupt()
+                except Exception:
+                    logger.debug(
+                        "Failed to interrupt Antigravity turn",
+                        exc_info=True,
+                    )
 
         # A cron turn performs its API request on the conversation thread to
         # avoid the nested interrupt-worker deadlock.  Unlike the normal worker
