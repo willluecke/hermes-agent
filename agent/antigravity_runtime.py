@@ -56,6 +56,12 @@ _STATE_VERSION = 1
 # (gemini-4-hydrogen-low … -xhigh). Hermes Chat shows one model with an effort
 # picker; the effort becomes the suffix.
 _MODEL_EFFORTS = ("low", "medium", "high", "xhigh")
+# Levels a model offers when it is not the full ladder (``agy models`` on
+# Google AI Pro, 2026-12-07: Carbon has no xhigh, and agy rejects
+# ``gemini-4-carbon-xhigh`` as an unknown model).
+_MODEL_LEVELS = {
+    "gemini-4-carbon": ("low", "medium", "high"),
+}
 _EFFORT_MAP = {
     "none": "low",
     "minimal": "low",
@@ -157,7 +163,16 @@ def antigravity_model(model: Any, reasoning_config: Any = None) -> str:
         name = name.rsplit("/", 1)[-1]
     if any(name.endswith(f"-{level}") for level in _MODEL_EFFORTS):
         return name
-    return f"{name}-{antigravity_effort(reasoning_config)}"
+    effort = antigravity_effort(reasoning_config)
+    levels = _MODEL_LEVELS.get(name, _MODEL_EFFORTS)
+    if effort not in levels:
+        # The strongest level the model has below the one asked for.
+        wanted = _MODEL_EFFORTS.index(effort)
+        effort = next(
+            (level for level in reversed(levels) if _MODEL_EFFORTS.index(level) <= wanted),
+            levels[0],
+        )
+    return f"{name}-{effort}"
 
 
 def antigravity_command() -> str:

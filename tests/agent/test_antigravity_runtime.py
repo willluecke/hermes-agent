@@ -138,6 +138,10 @@ def _flag(argv, name):
         ("gemini-4-hydrogen", {"enabled": False}, "gemini-4-hydrogen-low"),
         ("gemini-4-hydrogen-medium", {"effort": "xhigh"}, "gemini-4-hydrogen-medium"),
         ("", None, "gemini-4-hydrogen-high"),
+        ("gemini-4-neon", {"effort": "xhigh"}, "gemini-4-neon-xhigh"),
+        ("gemini-4-carbon", {"effort": "xhigh"}, "gemini-4-carbon-high"),
+        ("gemini-4-carbon", {"ultracode": True}, "gemini-4-carbon-high"),
+        ("gemini-4-carbon", {"effort": "medium"}, "gemini-4-carbon-medium"),
     ],
 )
 def test_effort_becomes_the_model_suffix(model, config, expected):
