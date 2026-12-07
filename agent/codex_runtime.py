@@ -417,7 +417,7 @@ def _wrap_turn_input(context: str, user_message: Any, closing: str) -> Any:
     return context + str(user_message) + closing
 
 
-def _codex_history_handoff(entries: List[tuple], user_message: Any) -> Any:
+def _codex_history_handoff(entries: List[tuple], user_message: Any, note: str = "") -> Any:
     """Seed a fresh native thread when no persisted Codex thread can resume.
 
     The app-server runtime accepts only the current turn at ``turn/start``.
@@ -437,13 +437,14 @@ def _codex_history_handoff(entries: List[tuple], user_message: Any) -> Any:
         "<hermes_conversation_history>\n"
         + "\n\n".join(rendered)
         + _handoff_disclosure(omitted, truncated)
+        + note
         + "\n</hermes_conversation_history>\n\n"
         "<current_user_request>\n"
     )
     return _wrap_turn_input(context, user_message, "\n</current_user_request>")
 
 
-def _codex_catch_up_handoff(entries: List[tuple], user_message: Any) -> Any:
+def _codex_catch_up_handoff(entries: List[tuple], user_message: Any, note: str = "") -> Any:
     """Hand a resumed native thread only the messages it never saw.
 
     Switching models mid-conversation leaves the native thread intact but
@@ -466,6 +467,7 @@ def _codex_catch_up_handoff(entries: List[tuple], user_message: Any) -> Any:
         "<hermes_missed_messages>\n"
         + "\n\n".join(rendered)
         + _handoff_disclosure(omitted, truncated)
+        + note
         + "\n</hermes_missed_messages>\n\n"
         "<current_user_request>\n"
     )
@@ -482,6 +484,7 @@ _CODEX_CONTINUITY_REASONS = {
     "transcript-diverged": "the transcript was edited or rolled back since the thread's last turn",
     "history-restored": "earlier messages from before this chat's first Hermes turn were restored to its history",
     "context-reset": "Jim reset his context at Will's request",
+    "handoff-from": "Will chose to continue from an earlier message",
     "model-changed": "the model changed, so the thread was rebuilt with the new model's context window",
     "resume": "the recorded thread could not be resumed",
 }
@@ -496,9 +499,18 @@ def _announce_codex_continuity(
     reason: str,
     thread_id: str,
     reset: Optional[dict] = None,
+    pack: Any = None,
 ) -> None:
     """Show the user every turn that did not simply continue its thread."""
+    from agent.handoff_pack import coverage_text
+
     thread = thread_id[:8]
+    skipped = pack.skipped if pack is not None else 0
+    left_out = (
+        f" (the {plural(skipped, 'earlier one')} are in a transcript file it can open)"
+        if skipped
+        else ""
+    )
     if reset is not None:
         from agent.steward_policy import reset_text
         emit_continuity(
@@ -507,15 +519,14 @@ def _announce_codex_continuity(
         )
         return
     if rebuilt:
-        if not entries:
+        if not entries and not skipped:
             return  # A new conversation: nothing was lost.
         _, omitted, _ = _render_history_blocks(entries, _CODEX_HISTORY_HANDOFF_MAX_CHARS)
         carried = len(entries) - omitted
         text = (
             "Session rebuilt from the stored transcript: "
             f"{_CODEX_CONTINUITY_REASONS.get(reason, reason)}. "
-            f"New Codex thread {thread} was given {plural(carried, 'message')}"
-            + (f"; the {plural(omitted, 'oldest message')} did not fit." if omitted else ".")
+            f"New Codex thread {thread} was given {coverage_text(pack, carried, omitted)}."
         )
         emit_continuity(
             agent, "codex", "rebuilt", text,
@@ -529,7 +540,7 @@ def _announce_codex_continuity(
         cause = cause if isinstance(cause, str) and cause else None
         agent._resume_reason = None
         text = f"Session resumed from disk: Codex thread {thread}" + (f" ({cause})" if cause else "") + (
-            f", plus the {plural(len(entries), 'message')} added since its last turn."
+            f", plus the {plural(len(entries), 'message')} added since its last turn{left_out}."
             if entries else "."
         )
         emit_continuity(
@@ -539,7 +550,7 @@ def _announce_codex_continuity(
     if entries:
         emit_continuity(
             agent, "codex", "caught_up",
-            f"Passed {plural(len(entries), 'message')} added since this thread's last turn to Codex thread {thread}.",
+            f"Passed {plural(len(entries), 'message')} added since this thread's last turn to Codex thread {thread}{left_out}.",
             caught_up=len(entries), thread_id=thread_id,
         )
 
@@ -1853,6 +1864,12 @@ def run_codex_app_server_turn(
         # transcript handoff; the new thread gets the instructions, Will's
         # profile and the Talos state brief instead.
         resume_thread_id, pending_entries, continuity_reason = "", [], "context-reset"
+    from agent.handoff_pack import starts_fresh
+
+    if context_reset is None and starts_fresh(agent):
+        # "Continue from here": a new thread seeded from the picked message
+        # on, so the old thread's own context does not ride along either.
+        resume_thread_id, pending_entries, continuity_reason = "", [], "handoff-from"
     if pending_entries and resume_thread_id:
         logger.info(
             "codex thread %s is behind this conversation by %d messages; "
@@ -2059,13 +2076,18 @@ def run_codex_app_server_turn(
         else:
             handoff_entries = pending_entries
             build_turn_input = _codex_catch_up_handoff
+        from agent.handoff_pack import pack_entries, pack_note
+
+        handoff_pack = pack_entries(agent, handoff_entries, full=prior_entries)
+        handoff_entries = handoff_pack.entries
         turn_input = (
-            build_turn_input(handoff_entries, user_message)
+            build_turn_input(handoff_entries, user_message, pack_note(handoff_pack))
             if handoff_entries
             else user_message
         )
         _announce_codex_continuity(
             agent,
+            pack=handoff_pack,
             rebuilt=build_turn_input is _codex_history_handoff,
             resumed=bool(
                 created_codex_session

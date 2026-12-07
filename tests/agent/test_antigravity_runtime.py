@@ -352,3 +352,41 @@ def test_missing_cli_is_a_clear_error(tmp_path, monkeypatch):
     result = _run(agent, [], "hi")
     assert not result["completed"]
     assert "not installed" in result["error"]
+
+
+# ── How much of the chat a new conversation is handed (agent.handoff_pack) ──
+
+
+def _long_history(pairs=12):
+    rows = []
+    for number in range(1, pairs + 1):
+        rows += [{"role": "user", "content": f"question {number}"},
+                 {"role": "assistant", "content": f"answer {number}"}]
+    return rows
+
+
+def test_joining_a_long_chat_hands_over_recent_work_and_a_file(tmp_path, fake_agy):
+    fake_agy.script(new_id="conv-h1", response="ok")
+    agent = _agent(tmp_path, _handoff_choice={"mode": "recent"})
+    _run(agent, _long_history(), "now on Gemini")
+    prompt = fake_agy.calls()[0]["stdin"]["message"]["content"]
+    assert "question 8" in prompt and "question 7" not in prompt
+    assert "14 earlier messages" in prompt and "/handoffs/" in prompt
+    rows = [e for e in agent.events if e[0] == "session.continuity"]
+    assert "of recent work" in rows[0][2]
+
+
+def test_continue_from_here_starts_a_new_gemini_conversation(tmp_path, fake_agy):
+    fake_agy.script(new_id="conv-h2", response="one")
+    agent = _agent(tmp_path)
+    first = _run(agent, [], "first topic")
+    history = first["messages"] + [{"role": "user", "content": "second topic"},
+                                   {"role": "assistant", "content": "about the second"}]
+    agent._handoff_choice = {"mode": "from", "text": "second topic", "role": "user"}
+    fake_agy.script(new_id="conv-h3", response="two")
+    _run(agent, history, "carry on")
+    call = fake_agy.calls()[1]
+    assert _flag(call["argv"], "--conversation") is None
+    prompt = call["stdin"]["message"]["content"]
+    assert "second topic" in prompt and "first topic" not in prompt
+    assert agent._antigravity_resume_state["conversation_id"] == "conv-h3"

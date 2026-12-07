@@ -427,9 +427,15 @@ def _claude_handoff_entries(messages: list[dict[str, Any]]) -> list[tuple[str, s
     return entries
 
 
-def claude_handoff_coverage(messages: list[dict[str, Any]]) -> tuple[int, int]:
-    """``(carried, omitted)`` message counts a handoff of ``messages`` would have."""
-    entries = _claude_handoff_entries(messages)
+def claude_handoff_coverage(
+    messages: list[dict[str, Any]], *, pack: Any = None
+) -> tuple[int, int]:
+    """``(carried, omitted)`` message counts a handoff of ``messages`` would have.
+
+    With a ``pack`` (agent.handoff_pack) the counts are of what it kept; the
+    messages it left out are ``pack.skipped``.
+    """
+    entries = pack.entries if pack is not None else _claude_handoff_entries(messages)
     _, omitted, _ = render_history_blocks(
         entries, CLAUDE_HANDOFF_MAX_CHARS, _render_claude_block
     )
@@ -441,14 +447,23 @@ def _render_claude_block(role: str, text: str) -> str:
 
 
 def claude_history_handoff(
-    messages: list[dict[str, Any]], user_message: str, *, lead: str = CLAUDE_HANDOFF_LEAD
+    messages: list[dict[str, Any]],
+    user_message: str,
+    *,
+    lead: str = CLAUDE_HANDOFF_LEAD,
+    pack: Any = None,
 ) -> str:
+    """The transcript handoff for ``messages``, or only what ``pack`` kept."""
+    from agent.handoff_pack import pack_note
+
     blocks, omitted, truncated = render_history_blocks(
-        _claude_handoff_entries(messages), CLAUDE_HANDOFF_MAX_CHARS, _render_claude_block
+        pack.entries if pack is not None else _claude_handoff_entries(messages),
+        CLAUDE_HANDOFF_MAX_CHARS,
+        _render_claude_block,
     )
     if not blocks:
         return user_message
-    transcript = "\n\n".join(blocks) + handoff_disclosure(omitted, truncated)
+    transcript = "\n\n".join(blocks) + handoff_disclosure(omitted, truncated) + pack_note(pack)
     return (
         f"{lead}\n\n"
         f"Transcript:\n{transcript}\n\n"
@@ -1200,30 +1215,39 @@ def _announce_claude_continuity(
     delta: list[dict[str, Any]],
     session_id: str,
     resume_cause: str = "",
+    pack: Any = None,
 ) -> None:
     """Show the user every turn that did not simply continue its session."""
+    from agent.handoff_pack import coverage_text
+
     short = session_id[:8]
+    skipped = pack.skipped if pack is not None else 0
     if rebuild_reason:
-        carried, omitted = claude_handoff_coverage(prior_messages)
-        if not carried and not omitted:
+        carried, omitted = claude_handoff_coverage(prior_messages, pack=pack)
+        if not carried and not omitted and not skipped:
             return  # A new conversation: nothing was lost.
         text = (
             f"Session rebuilt from the stored transcript: {rebuild_reason}. "
-            f"The new Claude session was given {plural(carried, 'message')}"
-            + (f"; the {plural(omitted, 'oldest message')} did not fit." if omitted else ".")
+            f"The new Claude session was given {coverage_text(pack, carried, omitted)}."
         )
         emit_continuity(
             agent, "claude-code", "rebuilt", text,
-            reason=rebuild_reason, carried=carried, omitted=omitted,
+            reason=rebuild_reason, carried=carried, omitted=omitted + skipped,
             previous_session_id=session_id,
         )
         return
+    passed = len(pack.entries) if pack is not None else len(delta)
+    left_out = (
+        f" (the {plural(skipped, 'earlier one')} are in a transcript file it can open)"
+        if skipped
+        else ""
+    )
     if resumed_from_disk:
         text = (
             f"Session resumed from disk: Claude session {short}"
             + (f" ({resume_cause})" if resume_cause else "")
             + (
-                f", plus the {plural(len(delta), 'message')} added since its last turn."
+                f", plus the {plural(passed, 'message')} added since its last turn{left_out}."
                 if delta else "."
             )
         )
@@ -1235,7 +1259,7 @@ def _announce_claude_continuity(
     if delta:
         emit_continuity(
             agent, "claude-code", "caught_up",
-            f"Passed {plural(len(delta), 'message')} added since this session's last turn to Claude session {short}.",
+            f"Passed {plural(passed, 'message')} added since this session's last turn to Claude session {short}{left_out}.",
             caught_up=len(delta), session_id=session_id,
         )
 
@@ -1319,6 +1343,20 @@ def run_claude_code_turn(
             except Exception:
                 logger.debug("Claude Code session close before reset failed", exc_info=True)
             agent._claude_code_session = None
+    from agent.handoff_pack import FROM_REASON, starts_fresh
+
+    # "Continue from here": a new Claude session seeded from the picked
+    # message on, so neither the older transcript nor this lane's own older
+    # session rides along.
+    handoff_fresh = context_reset is None and starts_fresh(agent)
+    if handoff_fresh:
+        durable_resume = False
+        if getattr(agent, '_claude_code_session', None) is not None:
+            try:
+                agent._claude_code_session.close()
+            except Exception:
+                logger.debug("Claude Code session close before a handoff restart failed", exc_info=True)
+            agent._claude_code_session = None
     read_only = bool(getattr(agent, "read_only", False))
     if read_only:
         runtime_contract += (
@@ -1396,7 +1434,9 @@ def run_claude_code_turn(
         # stored transcript. Say why, in the log and in the conversation, so
         # a lost session is never silent (2026-09-25).
         rebuild_reason = (
-            "no Claude session was recorded for this conversation on this runtime"
+            FROM_REASON
+            if handoff_fresh
+            else "no Claude session was recorded for this conversation on this runtime"
             if not prior_session_id
             else "its session record is from an older Hermes version"
             if prior_state.get("version") != _CLAUDE_SESSION_STATE_VERSION
@@ -1418,6 +1458,19 @@ def run_claude_code_turn(
             getattr(agent, "session_id", ""),
             rebuild_reason,
         )
+    from agent.handoff_pack import pack_entries
+
+    handoff_pack = None
+    if context_reset is None:
+        if resident_continuity or durable_resume:
+            if continuity_delta:
+                handoff_pack = pack_entries(
+                    agent,
+                    _claude_handoff_entries(continuity_delta),
+                    full=_claude_handoff_entries(prior_messages),
+                )
+        else:
+            handoff_pack = pack_entries(agent, _claude_handoff_entries(prior_messages))
     if context_reset is not None:
         from agent.steward_policy import reset_text
         emit_continuity(agent, "claude-code", "reset", reset_text(context_reset, "Claude session", "(fresh)"),
@@ -1431,6 +1484,7 @@ def run_claude_code_turn(
             resume_cause=resume_cause,
             delta=continuity_delta,
             session_id=prior_session_id,
+            pack=handoff_pack,
         )
 
     with tempfile.TemporaryDirectory(prefix="hermes-claude-images-") as image_dir:
@@ -1453,7 +1507,9 @@ def run_claude_code_turn(
             prompt = prompt_text
         elif resident_continuity or durable_resume:
             prompt = (
-                claude_history_handoff(continuity_delta, prompt_text, lead=CLAUDE_DELTA_LEAD)
+                claude_history_handoff(
+                    continuity_delta, prompt_text, lead=CLAUDE_DELTA_LEAD, pack=handoff_pack
+                )
                 if continuity_delta
                 else prompt_text
             )
@@ -1462,6 +1518,7 @@ def run_claude_code_turn(
                 prior_messages,
                 prompt_text,
                 lead=CLAUDE_REBUILD_LEAD.format(reason=rebuild_reason),
+                pack=handoff_pack,
             )
         sections = [prompt]
         if steward and isinstance(getattr(agent, "_turn_source", None), dict):

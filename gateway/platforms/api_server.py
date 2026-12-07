@@ -9461,6 +9461,16 @@ class APIServerAdapter(BasePlatformAdapter):
                 turn_source = _turn_source(body.get("turn_source"), session=session_id or "", project=project or "")
             except ValueError as exc:
                 return web.json_response(_openai_error(str(exc)), status=400)
+        # How much of the conversation a subscription CLI is handed when it
+        # starts or catches up (agent.handoff_pack). Per turn and outside
+        # model_options, so it never changes the cached agent's identity.
+        from agent.handoff_pack import clean_handoff
+
+        handoff_choice = None
+        if body.get("handoff") is not None:
+            handoff_choice = clean_handoff(body.get("handoff"))
+            if handoff_choice is None:
+                return web.json_response(_openai_error("handoff must be {mode: recent|all|from}"), status=400)
 
         # A managed sync goal owns continuation and its turn cap. Older callers
         # omit this field and retain native /goal behavior unchanged.
@@ -9890,6 +9900,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             # the scoped MCP server.
                             agent._steward_review = steward_review
                             agent._turn_source = turn_source
+                            agent._handoff_choice = handoff_choice
                             # Bind approval/session identity for this API run via
                             # contextvars so concurrent runs do not share process
                             # environment state.
@@ -10038,6 +10049,7 @@ class APIServerAdapter(BasePlatformAdapter):
                                 _clear_turn_process_ownership(agent)
                                 agent._steward_review = None
                                 agent._turn_source = None
+                                agent._handoff_choice = None
                             try:
                                 unregister_gateway_notify(approval_session_key)
                             finally:

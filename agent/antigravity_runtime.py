@@ -303,21 +303,26 @@ def _handoff_entries(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return _claude_handoff_entries(messages)
 
 
-def handoff_coverage(messages: list[dict[str, Any]]) -> tuple[int, int]:
-    entries = _handoff_entries(messages)
+def handoff_coverage(messages: list[dict[str, Any]], *, pack: Any = None) -> tuple[int, int]:
+    entries = pack.entries if pack is not None else _handoff_entries(messages)
     _, omitted, _ = render_history_blocks(entries, HANDOFF_MAX_CHARS, _render_block)
     return len(entries) - omitted, omitted
 
 
 def history_handoff(
-    messages: list[dict[str, Any]], user_message: str, *, lead: str
+    messages: list[dict[str, Any]], user_message: str, *, lead: str, pack: Any = None
 ) -> str:
+    """The transcript handoff for ``messages``, or only what ``pack`` kept."""
+    from agent.handoff_pack import pack_note
+
     blocks, omitted, truncated = render_history_blocks(
-        _handoff_entries(messages), HANDOFF_MAX_CHARS, _render_block
+        pack.entries if pack is not None else _handoff_entries(messages),
+        HANDOFF_MAX_CHARS,
+        _render_block,
     )
     if not blocks:
         return user_message
-    transcript = "\n\n".join(blocks) + handoff_disclosure(omitted, truncated)
+    transcript = "\n\n".join(blocks) + handoff_disclosure(omitted, truncated) + pack_note(pack)
     return f"{lead}\n\nTranscript:\n{transcript}\n\nCurrent request:\n{user_message}"
 
 
@@ -722,32 +727,41 @@ def _announce_continuity(
     rebuild_reason: str,
     delta: list[dict[str, Any]],
     conversation_id: str,
+    pack: Any = None,
 ) -> None:
+    from agent.handoff_pack import coverage_text
+
+    skipped = pack.skipped if pack is not None else 0
     if rebuild_reason:
-        carried, omitted = handoff_coverage(prior_messages)
-        if not carried and not omitted:
+        carried, omitted = handoff_coverage(prior_messages, pack=pack)
+        if not carried and not omitted and not skipped:
             return  # A new conversation: nothing to carry.
         emit_continuity(
             agent,
             ANTIGRAVITY_CONTINUITY_RUNTIME,
             "rebuilt",
             f"New Gemini session seeded from the stored transcript: {rebuild_reason}. "
-            f"It was given {plural(carried, 'message')}"
-            + (f"; the {plural(omitted, 'oldest message')} did not fit." if omitted else "."),
+            f"It was given {coverage_text(pack, carried, omitted)}.",
             reason=rebuild_reason,
             carried=carried,
-            omitted=omitted,
+            omitted=omitted + skipped,
             previous_session_id=conversation_id,
         )
         return
     if delta:
+        passed = len(pack.entries) if pack is not None else len(delta)
+        left_out = (
+            f" (the {plural(skipped, 'earlier one')} are in a transcript file it can open)"
+            if skipped
+            else ""
+        )
         emit_continuity(
             agent,
             ANTIGRAVITY_CONTINUITY_RUNTIME,
             "caught_up",
-            f"Passed {plural(len(delta), 'message')} added since this session's last "
-            f"turn to Gemini conversation {conversation_id[:8]}.",
-            caught_up=len(delta),
+            f"Passed {plural(passed, 'message')} added since this session's last "
+            f"turn to Gemini conversation {conversation_id[:8]}{left_out}.",
+            caught_up=passed,
             session_id=conversation_id,
         )
 
@@ -785,10 +799,19 @@ def run_antigravity_turn(
         and state.get("cwd") == cwd
         and continues
     )
+    from agent.handoff_pack import FROM_REASON, pack_entries, starts_fresh
+
+    # "Continue from here": a new Gemini conversation seeded from the picked
+    # message on, so the old conversation's own context does not ride along.
+    handoff_fresh = starts_fresh(agent)
+    if handoff_fresh:
+        resume = False
     rebuild_reason = ""
     if not resume:
         rebuild_reason = (
-            "no Gemini session was recorded for this conversation"
+            FROM_REASON
+            if handoff_fresh
+            else "no Gemini session was recorded for this conversation"
             if not prior_id
             else "its session record is from an older Hermes version"
             if state.get("version") != _STATE_VERSION
@@ -810,13 +833,17 @@ def run_antigravity_turn(
         if not prompt_text and attached_images:
             prompt_text = "Please inspect the attached image(s)."
 
-        def _compose(resuming: bool, reason: str) -> str:
+        def _compose(resuming: bool, reason: str, pack: Any) -> str:
             if resuming:
-                body = history_handoff(delta, prompt_text, lead=DELTA_LEAD) if delta else prompt_text
+                body = (
+                    history_handoff(delta, prompt_text, lead=DELTA_LEAD, pack=pack)
+                    if delta
+                    else prompt_text
+                )
                 sections = [body]
             else:
                 body = history_handoff(
-                    prior_messages, prompt_text, lead=REBUILD_LEAD.format(reason=reason)
+                    prior_messages, prompt_text, lead=REBUILD_LEAD.format(reason=reason), pack=pack
                 )
                 sections = [RUNTIME_NOTE + (" " + READ_ONLY_NOTE if read_only else ""), body]
             if read_only and resuming:
@@ -865,14 +892,22 @@ def run_antigravity_turn(
 
         try:
             if resume:
+                delta_pack = (
+                    pack_entries(
+                        agent, _handoff_entries(delta), full=_handoff_entries(prior_messages)
+                    )
+                    if delta
+                    else None
+                )
                 _announce_continuity(
                     agent,
                     prior_messages=prior_messages,
                     rebuild_reason="",
                     delta=delta,
                     conversation_id=prior_id,
+                    pack=delta_pack,
                 )
-                result = _attempt(prior_id, _compose(True, ""))
+                result = _attempt(prior_id, _compose(True, "", delta_pack))
                 if (
                     result.error
                     and not result.interrupted
@@ -893,14 +928,16 @@ def run_antigravity_turn(
                         getattr(agent, "session_id", ""),
                         rebuild_reason,
                     )
+                rebuild_pack = pack_entries(agent, _handoff_entries(prior_messages))
                 _announce_continuity(
                     agent,
                     prior_messages=prior_messages,
                     rebuild_reason=rebuild_reason,
                     delta=[],
                     conversation_id=prior_id,
+                    pack=rebuild_pack,
                 )
-                result = _attempt(None, _compose(False, rebuild_reason))
+                result = _attempt(None, _compose(False, rebuild_reason, rebuild_pack))
         except FileNotFoundError:
             error = (
                 "The Antigravity CLI (agy) is not installed on this server. Install it "
