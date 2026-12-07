@@ -2057,6 +2057,8 @@ def run_codex_app_server_turn(
         # session, so files created by an earlier turn are protected too.
         snapshot = None
         if not bool(getattr(agent, "read_only", False)):
+            if getattr(agent._codex_session, "workspace_snapshot_enabled", False):
+                agent._emit_status("Preparing a workspace recovery snapshot before Codex starts.")
             snapshot = agent._codex_session.capture_workspace_snapshot(
                 str(effective_task_id or "")
             )

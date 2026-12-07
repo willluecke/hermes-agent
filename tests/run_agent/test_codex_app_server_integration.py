@@ -196,14 +196,14 @@ class TestRunConversationCodexPath:
             "tools.workspace_snapshots.capture_workspace_snapshot", fake_snapshot
         )
 
-        agent = _make_codex_agent()
+        agent = _make_codex_agent(status_callback=lambda kind, text: order.append(text))
         agent.session_cwd = str(workspace)
         agent.session_project = "reg-watch"
         with patch.object(agent, "_spawn_background_review", return_value=None):
             result = agent.run_conversation("continue")
 
         assert result["completed"] is True
-        assert order == ["snapshot", "turn"]
+        assert order == ["Preparing a workspace recovery snapshot before Codex starts.", "snapshot", "turn"]
         assert agent._last_workspace_snapshot == {"snapshot_id": "snap-1"}
 
     def test_workspace_snapshot_failure_prevents_native_turn(

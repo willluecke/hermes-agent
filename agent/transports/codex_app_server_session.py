@@ -2150,10 +2150,14 @@ class CodexAppServerSession:
         except Exception:
             return self._hermes_session_id
 
+    @property
+    def workspace_snapshot_enabled(self) -> bool:
+        policy = getattr(self, "_workspace_snapshot_policy", None)
+        return bool(getattr(policy, "enabled", False))
+
     def capture_workspace_snapshot(self, task_id: str) -> Any:
         """Create a fail-closed recovery point for the current workspace."""
-        policy = getattr(self, "_workspace_snapshot_policy", None)
-        if policy is None or not getattr(policy, "enabled", False):
+        if not self.workspace_snapshot_enabled:
             return None
         from tools.workspace_snapshots import capture_workspace_snapshot
 
@@ -2165,7 +2169,7 @@ class CodexAppServerSession:
             project=project,
             session_id=self._hermes_session_id,
             task_id=str(task_id or ""),
-            policy=policy,
+            policy=self._workspace_snapshot_policy,
         )
 
     def _capture_reversible_command_delete(
