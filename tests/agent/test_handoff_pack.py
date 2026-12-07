@@ -1,11 +1,11 @@
 """How much of a conversation a subscription CLI is handed (agent.handoff_pack).
 
 Hermes Chat sends ``handoff`` with every turn: ``recent`` (the default in the
-app), ``all``, or ``from`` a message the user picked. A model that joins a
-chat, or catches up after other models answered, gets that part word for
-word; anything older is saved to a transcript file it can open. ``from`` also
-starts the lane's session over. Callers that send nothing keep the old
-whole-transcript handoff.
+app), ``all``, or ``from`` a message the user picked. ``recent`` and ``from``
+hand over exchanges (Will's messages and the final answers), word for word;
+older exchanges and the narration between tool calls go to a transcript file
+the model can open. ``from`` also starts the lane's session over. Callers that
+send nothing keep the old whole-transcript handoff.
 """
 from __future__ import annotations
 
@@ -60,25 +60,42 @@ def test_no_choice_keeps_the_whole_transcript():
     assert not hp.starts_fresh(agent)
 
 
-def test_recent_keeps_the_last_messages_and_saves_the_rest(tmp_path):
+def test_recent_keeps_the_last_ten_exchanges_and_saves_the_rest(tmp_path):
     agent = SimpleNamespace(session_id="hermes-chat-abc", _handoff_choice={"mode": "recent"})
     pack = hp.pack_entries(agent, _dialogue(12))
-    assert pack.entries[0] == ("user", "question 8")
-    assert len(pack.entries) == hp.RECENT_MESSAGES and pack.skipped == 14
+    assert pack.entries[0] == ("user", "question 3")
+    assert pack.exchanges == hp.RECENT_EXCHANGES and len(pack.entries) == 20 and pack.skipped == 4
     saved = Path(pack.transcript_path)
     assert saved.name == "hermes-chat-abc.md"
     text = saved.read_text()
     assert "question 1" in text and "answer 12" in text
     note = hp.pack_note(pack)
-    assert "14 earlier messages" in note and str(saved) in note
+    assert "last 10 exchanges" in note and "other 4 messages" in note and str(saved) in note
 
 
-def test_recent_starts_on_a_user_message():
-    # An odd window would open on a reply; it widens back to the question.
-    entries = [("user", "q1"), ("assistant", "a1"), ("assistant", "a1b")] + _dialogue(5)
-    agent = SimpleNamespace(session_id="s", _handoff_choice={"mode": "recent"})
+def test_recent_hands_over_final_answers_not_the_narration_between_tool_calls():
+    # Will, 2026-12-07: "only the last 10 back and forth from me and the
+    # model's final answer". Narration rows go to the file, with Everything.
+    entries = []
+    for number in range(1, 13):
+        entries += [("user", f"question {number}"), ("assistant", f"let me check {number}"),
+                    ("assistant", f"still looking {number}"), ("assistant", f"answer {number}")]
+    agent = SimpleNamespace(session_id="s-narration", _handoff_choice={"mode": "recent"})
     pack = hp.pack_entries(agent, entries)
-    assert pack.entries[0][0] == "user"
+    assert pack.entries[:2] == [("user", "question 3"), ("assistant", "answer 3")]
+    assert all("let me check" not in text and "still looking" not in text for _, text in pack.entries)
+    assert pack.exchanges == 10 and pack.skipped == len(entries) - 20
+    assert "let me check 12" in Path(pack.transcript_path).read_text()
+    everything = hp.pack_entries(SimpleNamespace(session_id="s", _handoff_choice={"mode": "all"}), entries)
+    assert len(everything.entries) == len(entries)
+
+
+def test_a_short_chat_with_narration_still_drops_the_narration():
+    entries = [("user", "q1"), ("assistant", "let me look"), ("assistant", "a1"), ("user", "q2"), ("assistant", "a2")]
+    agent = SimpleNamespace(session_id="s-short", _handoff_choice={"mode": "recent"})
+    pack = hp.pack_entries(agent, entries)
+    assert pack.entries == [("user", "q1"), ("assistant", "a1"), ("user", "q2"), ("assistant", "a2")]
+    assert pack.skipped == 1 and pack.transcript_path
 
 
 def test_a_short_chat_is_handed_over_whole():
@@ -117,14 +134,14 @@ def test_a_picked_message_that_is_gone_falls_back_to_recent_work():
     agent = SimpleNamespace(session_id="s", _handoff_choice={"mode": "from", "text": "never said"})
     pack = hp.pack_entries(agent, _dialogue(12))
     assert pack.anchor_missing and pack.mode == "recent"
-    assert pack.entries[0] == ("user", "question 8")
+    assert pack.entries[0] == ("user", "question 3")
     assert "was not found" in hp.pack_note(pack)
 
 
 def test_a_delta_saves_the_whole_conversation_to_the_file():
     agent = SimpleNamespace(session_id="s-delta", _handoff_choice={"mode": "recent"})
     full = _dialogue(20)
-    pack = hp.pack_entries(agent, full[-16:], full=full)
+    pack = hp.pack_entries(agent, full[-26:], full=full)
     assert pack.skipped == 6
     assert "question 1" in Path(pack.transcript_path).read_text()
 
@@ -132,8 +149,8 @@ def test_a_delta_saves_the_whole_conversation_to_the_file():
 def test_coverage_text():
     agent = SimpleNamespace(session_id="s", _handoff_choice={"mode": "recent"})
     pack = hp.pack_entries(agent, _dialogue(12))
-    assert hp.coverage_text(pack, 10, 0) == (
-        "10 messages of recent work; the 14 earlier messages are in a transcript file it can open"
+    assert hp.coverage_text(pack, 20, 0) == (
+        "10 exchanges of recent work (20 messages); the other 4 messages are in a transcript file it can open"
     )
     assert hp.coverage_text(None, 4, 0) == "4 messages"
     assert hp.coverage_text(None, 4, 2) == "4 messages; the 2 oldest messages did not fit"
@@ -186,11 +203,11 @@ def test_claude_joining_a_long_chat_gets_recent_work_and_a_file(claude_lane):
     agent = claude_lane.make(f"hermes-chat-{uuid4()}", {"mode": "recent"})
     agent.run_conversation("Now on Claude.", conversation_history=_messages(12))
     prompt = claude_lane.calls[0].prompt
-    assert "question 8" in prompt and "question 7" not in prompt
-    assert "14 earlier messages" in prompt and "/handoffs/" in prompt
+    assert "question 3" in prompt and "question 2" not in prompt
+    assert "other 4 messages" in prompt and "/handoffs/" in prompt
     rows = [(preview, kw) for event, preview, kw in agent.rows if event == "session.continuity"]
     assert rows and rows[0][1]["mode"] == "rebuilt"
-    assert "of recent work; the 14 earlier messages are in a transcript file" in rows[0][0]
+    assert "10 exchanges of recent work (20 messages); the other 4 messages are in a transcript file" in rows[0][0]
 
 
 def test_claude_without_a_choice_still_gets_everything(claude_lane):
@@ -287,8 +304,8 @@ def test_codex_joining_a_long_chat_gets_recent_work_and_a_file(tmp_path, codex_l
     run_codex_app_server_turn(agent, user_message="Now on Codex.", original_user_message="Now on Codex.",
                               messages=messages, effective_task_id="t")
     sent = str(codex_lane.instances[0].inputs[0])
-    assert "question 8" in sent and "question 7" not in sent
-    assert "14 earlier messages" in sent and "/handoffs/" in sent
+    assert "question 3" in sent and "question 2" not in sent
+    assert "other 4 messages" in sent and "/handoffs/" in sent
 
 
 def test_codex_continue_from_here_starts_a_fresh_thread(tmp_path, codex_lane):

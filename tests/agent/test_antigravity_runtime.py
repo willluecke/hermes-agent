@@ -370,8 +370,8 @@ def test_joining_a_long_chat_hands_over_recent_work_and_a_file(tmp_path, fake_ag
     agent = _agent(tmp_path, _handoff_choice={"mode": "recent"})
     _run(agent, _long_history(), "now on Gemini")
     prompt = fake_agy.calls()[0]["stdin"]["message"]["content"]
-    assert "question 8" in prompt and "question 7" not in prompt
-    assert "14 earlier messages" in prompt and "/handoffs/" in prompt
+    assert "question 3" in prompt and "question 2" not in prompt
+    assert "other 4 messages" in prompt and "/handoffs/" in prompt
     rows = [e for e in agent.events if e[0] == "session.continuity"]
     assert "of recent work" in rows[0][2]
 

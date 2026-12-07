@@ -9,14 +9,19 @@ every later turn, and it buries the current task under old topics.
 
 Hermes Chat now sends a choice with every turn (``handoff`` on /v1/runs):
 
-- ``recent``: the last :data:`RECENT_MESSAGES` messages, starting on a user
-  message, word for word. Everything older is saved to a transcript file the
-  model can open when the request depends on it.
-- ``all``: everything, as before. Also the default for callers that send no
-  choice (workers, cron, other platforms), so they behave as they always did.
-- ``from``: start at the message the user picked ("Continue from here"). It
-  also starts the lane's session fresh, so the model's own older context does
-  not ride along either.
+- ``recent``: the last :data:`RECENT_EXCHANGES` exchanges, word for word: each
+  of Will's messages and the final answer to it. Older exchanges, and the
+  narration a model wrote between tool calls ("Let me check X..."), are saved
+  to a transcript file the model can open when the request depends on them.
+- ``all``: every message, narration included, as before. Also the default
+  for callers that send no choice (workers, cron, other platforms), so they
+  behave as they always did.
+- ``from``: the exchanges from the message the user picked ("Continue from
+  here"). It also starts the lane's session fresh, so the model's own older
+  context does not ride along either.
+
+Tool calls and tool output are never part of a handoff in any mode: the
+stored dialogue the lanes hand over holds only text.
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-RECENT_MESSAGES = 10
+RECENT_EXCHANGES = 10
 MODES = ("recent", "all", "from")
 DEFAULT_CHOICE = {"mode": "all"}
 FROM_REASON = "Will chose to continue from an earlier message"
@@ -48,6 +53,7 @@ class HandoffPack:
     mode: str = "all"
     transcript_path: Optional[str] = None
     anchor_missing: bool = False
+    exchanges: int = 0
 
 
 def clean_handoff(value: Any) -> Optional[dict]:
@@ -127,12 +133,26 @@ def _anchor(entries: Sequence, choice: dict) -> Optional[int]:
     return min(candidates, key=lambda index: (abs((last - index) - after), -index))
 
 
-def _recent_start(entries: Sequence) -> int:
-    start = max(0, len(entries) - RECENT_MESSAGES)
-    # Begin on the user message that asked for the first reply kept.
-    while start > 0 and entries[start][0] != "user":
-        start -= 1
-    return start
+def exchanges(entries: Sequence) -> list:
+    """Will's messages and the final answer to each.
+
+    Of several assistant rows in a row only the last stays: the ones before it
+    are narration between tool calls on the native Hermes models, or an answer
+    restated after a verification send-back. On 2026-12-07 one chat held 138
+    narration rows to Will's 21 messages, so ten raw messages could be three
+    exchanges and filler.
+    """
+    kept = []
+    for index, entry in enumerate(entries):
+        if entry[0] == "assistant" and index + 1 < len(entries) and entries[index + 1][0] == "assistant":
+            continue
+        kept.append(entry)
+    return kept
+
+
+def _recent_start(dialogue: Sequence) -> int:
+    users = [index for index, entry in enumerate(dialogue) if entry[0] == "user"]
+    return users[-RECENT_EXCHANGES] if len(users) > RECENT_EXCHANGES else 0
 
 
 def _safe_name(value: str) -> str:
@@ -186,10 +206,11 @@ def pack_entries(
     mode = choice["mode"]
     if mode == "all" or not entries:
         return HandoffPack(entries, 0, mode)
+    dialogue = exchanges(entries)
     start: Optional[int] = None
     anchor_missing = False
     if mode == "from":
-        start = _anchor(entries, choice)
+        start = _anchor(dialogue, choice)
         if start is None:
             anchor_missing = True
             logger.warning(
@@ -197,15 +218,17 @@ def pack_entries(
                 getattr(agent, "session_id", ""),
             )
     if start is None:
-        start = _recent_start(entries)
+        start = _recent_start(dialogue)
+    kept = dialogue[start:]
     pack = HandoffPack(
-        entries[start:],
-        start,
+        kept,
+        len(entries) - len(kept),
         "recent" if anchor_missing else mode,
         None,
         anchor_missing,
+        sum(1 for entry in kept if entry[0] == "user"),
     )
-    if start:
+    if pack.skipped:
         pack.transcript_path = write_transcript(agent, list(full) if full is not None else entries)
     return pack
 
@@ -217,9 +240,11 @@ def pack_note(pack: Optional[HandoffPack]) -> str:
     from agent.continuity import plural
 
     what = (
-        "This handoff starts at the message Will chose to continue from"
+        "This handoff starts at the message Will chose to continue from and holds "
+        "his messages and the final answers"
         if pack.mode == "from"
-        else "This handoff holds only the recent part of the conversation"
+        else f"This handoff holds the last {plural(pack.exchanges, 'exchange')} of the "
+        "conversation: Will's messages and the final answers"
     )
     missing = (
         " (the message Will picked to continue from was not found, so the recent part is given instead)"
@@ -232,8 +257,8 @@ def pack_note(pack: Optional[HandoffPack]) -> str:
         else ""
     )
     return (
-        f"\n[Hermes: {what}{missing}; the {plural(pack.skipped, 'earlier message')} "
-        f"before it are not included.{where}]"
+        f"\n[Hermes: {what}{missing}. The other {plural(pack.skipped, 'message')} "
+        f"(earlier exchanges and narration between tool calls) are not included.{where}]"
     )
 
 
@@ -245,8 +270,10 @@ def coverage_text(pack: Optional[HandoffPack], carried: int, budget_omitted: int
         return f"{plural(carried, 'message')}" + (
             f"; the {plural(budget_omitted, 'oldest message')} did not fit" if budget_omitted else ""
         )
-    start = "from the message you picked" if pack.mode == "from" else "of recent work"
-    saved = " are in a transcript file it can open" if pack.transcript_path else " were left out"
-    return (
-        f"{plural(carried, 'message')} {start}; the {plural(pack.skipped + budget_omitted, 'earlier message')}{saved}"
+    given = (
+        f"{plural(carried, 'message')} from the message you picked"
+        if pack.mode == "from"
+        else f"{plural(pack.exchanges, 'exchange')} of recent work ({plural(carried, 'message')})"
     )
+    saved = " are in a transcript file it can open" if pack.transcript_path else " were left out"
+    return f"{given}; the other {plural(pack.skipped + budget_omitted, 'message')}{saved}"
