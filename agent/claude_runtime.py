@@ -1468,9 +1468,12 @@ def run_claude_code_turn(
                     agent,
                     _claude_handoff_entries(continuity_delta),
                     full=_claude_handoff_entries(prior_messages),
+                    messages=prior_messages,
                 )
         else:
-            handoff_pack = pack_entries(agent, _claude_handoff_entries(prior_messages))
+            handoff_pack = pack_entries(
+                agent, _claude_handoff_entries(prior_messages), messages=prior_messages
+            )
     if context_reset is not None:
         from agent.steward_policy import reset_text
         emit_continuity(agent, "claude-code", "reset", reset_text(context_reset, "Claude session", "(fresh)"),

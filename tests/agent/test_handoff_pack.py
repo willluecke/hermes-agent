@@ -123,6 +123,12 @@ def test_from_uses_the_position_to_tell_repeated_messages_apart():
     assert hp.pack_entries(last, entries).skipped == 4
 
 
+def test_a_whole_message_beats_a_longer_one_that_starts_the_same():
+    agent = SimpleNamespace(session_id="s", _handoff_choice={"mode": "from", "text": "question 1", "role": "user"})
+    pack = hp.pack_entries(agent, _dialogue(12))
+    assert pack.entries[0] == ("user", "question 1") and pack.skipped == 0
+
+
 def test_a_stored_row_may_carry_a_note_after_the_picked_text():
     entries = _dialogue(6)
     entries[4] = ("user", "question 3\n\n[Automated note from Jev ...]")

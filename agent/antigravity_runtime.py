@@ -894,7 +894,10 @@ def run_antigravity_turn(
             if resume:
                 delta_pack = (
                     pack_entries(
-                        agent, _handoff_entries(delta), full=_handoff_entries(prior_messages)
+                        agent,
+                        _handoff_entries(delta),
+                        full=_handoff_entries(prior_messages),
+                        messages=prior_messages,
                     )
                     if delta
                     else None
@@ -928,7 +931,9 @@ def run_antigravity_turn(
                         getattr(agent, "session_id", ""),
                         rebuild_reason,
                     )
-                rebuild_pack = pack_entries(agent, _handoff_entries(prior_messages))
+                rebuild_pack = pack_entries(
+                    agent, _handoff_entries(prior_messages), messages=prior_messages
+                )
                 _announce_continuity(
                     agent,
                     prior_messages=prior_messages,

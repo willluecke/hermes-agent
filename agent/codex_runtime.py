@@ -2078,7 +2078,9 @@ def run_codex_app_server_turn(
             build_turn_input = _codex_catch_up_handoff
         from agent.handoff_pack import pack_entries, pack_note
 
-        handoff_pack = pack_entries(agent, handoff_entries, full=prior_entries)
+        handoff_pack = pack_entries(
+            agent, handoff_entries, full=prior_entries, messages=messages[:-1]
+        )
         handoff_entries = handoff_pack.entries
         turn_input = (
             build_turn_input(handoff_entries, user_message, pack_note(handoff_pack))

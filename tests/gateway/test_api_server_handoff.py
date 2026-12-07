@@ -90,3 +90,36 @@ async def test_a_malformed_handoff_is_refused(workspace, adapter, handoff):
             response = await cli.post("/v1/runs", json=_body(handoff=handoff))
             assert response.status == 400, await response.text()
             create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_runs_tool_calls_are_recorded_for_its_session(workspace, adapter):
+    """Every lane reports tools through the run's event callback; the API
+    server wraps it so the session's compact tool log (agent.tool_log) gets
+    each completed call with the turn's user message."""
+    from agent.tool_log import read_turns
+
+    agent = MagicMock()
+    created = {}
+
+    def _create(**kwargs):
+        created.update(kwargs)
+        return agent
+
+    def _run(user_message=None, conversation_history=None, task_id=None, **_):
+        callback = created["tool_progress_callback"]
+        callback("tool.started", "exec_command", "git status --short", {}, tool_call_id="c1")
+        callback("tool.completed", "exec_command", None, None, tool_call_id="c1", result=" M README.md")
+        return {"final_response": "ok"}
+
+    agent.run_conversation.side_effect = _run
+    agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+    async with TestClient(TestServer(_app(adapter))) as cli:
+        with patch.object(adapter, "_create_agent", side_effect=_create):
+            response = await cli.post("/v1/runs", json=_body(session_id="hermes-chat-toollog", input="Check the tree"))
+            assert response.status == 202, await response.text()
+            await _settled(cli, (await response.json())["run_id"])
+    turns = read_turns("hermes-chat-toollog")
+    assert len(turns) == 1 and turns[0]["turn"] == "Check the tree"
+    call, = turns[0]["calls"]
+    assert (call["tool"], call["input"], call["output"]) == ("exec_command", "git status --short", "M README.md")

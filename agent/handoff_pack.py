@@ -126,6 +126,16 @@ def _anchor(entries: Sequence, choice: dict) -> Optional[int]:
     ]
     if not candidates:
         return None
+    # "question 1" also starts "question 10": a row that continues the picked
+    # text past a word boundary (or not at all) is the better match.
+    picked = _normalized(text)[:_MATCH_CHARS]
+    whole = [
+        index
+        for index in candidates
+        if len(picked) >= _MATCH_CHARS
+        or _normalized(entry_text(entries[index][1]))[len(picked):len(picked) + 1] in {"", " "}
+    ]
+    candidates = whole or candidates
     after = choice.get("after")
     if not isinstance(after, int):
         return candidates[-1]
@@ -160,24 +170,141 @@ def _safe_name(value: str) -> str:
     return name[:120] or "conversation"
 
 
-def write_transcript(agent: Any, entries: Sequence) -> Optional[str]:
-    """Save the full dialogue where the model can open it; the path, or None."""
+def _raw_calls(message: dict) -> list:
+    calls = message.get("tool_calls")
+    if isinstance(calls, str):
+        try:
+            import json
+
+            calls = json.loads(calls)
+        except ValueError:
+            return []
+    return calls if isinstance(calls, list) else []
+
+
+def _transcript_items(entries: Sequence, messages: Optional[Sequence]) -> list:
+    """``(kind, payload)`` in order: ``user``/``assistant`` text, ``call`` dicts.
+
+    From the raw transcript when there is one: its tool rows are the calls of
+    the native and Codex turns. Otherwise from the dialogue entries.
+    """
+    if messages is None:
+        return [(entry[0], entry_text(entry[1])) for entry in entries]
+    from agent.tool_log import INPUT_MAX, OUTPUT_MAX, clip
+
+    items: list = []
+    pending: dict = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if message.get("_pre_verify_synthetic") or message.get("_verification_stop_synthetic"):
+            continue
+        if role in {"user", "assistant"}:
+            text = entry_text(message.get("content")).strip()
+            if text:
+                items.append((role, text))
+            if role == "assistant":
+                for call in _raw_calls(message):
+                    function = call.get("function") if isinstance(call, dict) else None
+                    if not isinstance(function, dict):
+                        continue
+                    record = {
+                        "tool": str(function.get("name") or "tool"),
+                        "input": clip(function.get("arguments"), INPUT_MAX),
+                        "output": "",
+                        "error": False,
+                    }
+                    items.append(("call", record))
+                    if call.get("id"):
+                        pending[str(call["id"])] = record
+        elif role == "tool":
+            record = pending.pop(str(message.get("tool_call_id") or ""), None)
+            if record is not None:
+                record["output"] = clip(entry_text(message.get("content")), OUTPUT_MAX)
+    return items
+
+
+def _call_lines(calls: Sequence) -> list:
+    lines = ["Tools used in this turn (compact log):"]
+    for call in calls:
+        head = f"- {call.get('tool') or 'tool'}"
+        if call.get("input"):
+            head += f": {call['input']}"
+        if call.get("error"):
+            head += " (failed)"
+        lines.append(head)
+        if call.get("output"):
+            lines.append("  → " + call["output"].replace("\n", "\n    "))
+    return lines + [""]
+
+
+def _matches_turn(user_text: str, recorded_turn: str) -> bool:
+    a, b = _normalized(user_text)[:120], _normalized(recorded_turn)[:120]
+    size = min(len(a), len(b))
+    return bool(size) and a[:size] == b[:size]
+
+
+def render_transcript(entries: Sequence, messages: Optional[Sequence], recorded: Sequence) -> list:
+    """The transcript file's lines: the dialogue, each turn's tool calls under
+    its user message. A turn's calls come from the recorded log when it has
+    them (every lane, from 2026-12-07) and otherwise from the stored tool rows."""
+    items = _transcript_items(entries, messages)
+    lines = [
+        "# Hermes Chat conversation transcript",
+        "",
+        "The whole conversation as text, oldest first, with a compact log of the "
+        "tools used in each turn (inputs and the start of each output, trimmed). "
+        "Saved by Hermes when a model was handed only part of the conversation.",
+        "",
+    ]
+    number = 0
+    cursor = 0
+    index = 0
+    while index < len(items):
+        kind, payload = items[index]
+        if kind != "user":
+            if kind != "call":
+                number += 1
+                lines.extend([f"## {number}. Assistant", "", payload.strip(), ""])
+            index += 1
+            continue
+        number += 1
+        lines.extend([f"## {number}. Will", "", payload.strip(), ""])
+        end = index + 1
+        while end < len(items) and items[end][0] != "user":
+            end += 1
+        turn = items[index + 1:end]
+        logged = None
+        for position in range(cursor, len(recorded)):
+            if _matches_turn(payload, str(recorded[position].get("turn") or "")):
+                logged = recorded[position]["calls"]
+                cursor = position + 1
+                break
+        calls = logged if logged is not None else [item[1] for item in turn if item[0] == "call"]
+        if calls:
+            lines.extend(_call_lines(calls))
+        for kind, text in turn:
+            if kind == "assistant":
+                number += 1
+                lines.extend([f"## {number}. Assistant", "", text.strip(), ""])
+        index = end
+    return lines
+
+
+def write_transcript(
+    agent: Any, entries: Sequence, messages: Optional[Sequence] = None
+) -> Optional[str]:
+    """Save the full dialogue and its tool log where the model can open it; the path, or None."""
     try:
         from hermes_constants import get_hermes_home
+        from agent.tool_log import read_turns
 
         directory = get_hermes_home() / "handoffs"
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{_safe_name(str(getattr(agent, 'session_id', '') or ''))}.md"
-        lines = [
-            "# Hermes Chat conversation transcript",
-            "",
-            "The whole conversation as text, oldest first. Saved by Hermes when a "
-            "model was handed only part of it.",
-            "",
-        ]
-        for number, entry in enumerate(entries, start=1):
-            speaker = "Will" if entry[0] == "user" else "Assistant"
-            lines.extend([f"## {number}. {speaker}", "", entry_text(entry[1]).strip(), ""])
+        session_id = str(getattr(agent, "session_id", "") or "")
+        path = directory / f"{_safe_name(session_id)}.md"
+        lines = render_transcript(entries, messages, read_turns(session_id) if session_id else [])
         fd, tmp = tempfile.mkstemp(dir=str(directory), prefix=".handoff-", suffix=".md")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -194,12 +321,18 @@ def write_transcript(agent: Any, entries: Sequence) -> Optional[str]:
 
 
 def pack_entries(
-    agent: Any, entries: Sequence, *, full: Optional[Sequence] = None
+    agent: Any,
+    entries: Sequence,
+    *,
+    full: Optional[Sequence] = None,
+    messages: Optional[Sequence] = None,
 ) -> HandoffPack:
     """Apply this turn's choice to ``entries`` (``(role, content)`` pairs).
 
     ``full`` is the whole dialogue when ``entries`` is only a catch-up delta;
-    it is what the transcript file holds.
+    it is what the transcript file holds. ``messages`` is the raw transcript
+    the file is rendered from when the lane has it (its tool rows are the
+    tool calls of turns from before the tool log existed).
     """
     entries = list(entries)
     choice = handoff_choice(agent)
@@ -229,7 +362,9 @@ def pack_entries(
         sum(1 for entry in kept if entry[0] == "user"),
     )
     if pack.skipped:
-        pack.transcript_path = write_transcript(agent, list(full) if full is not None else entries)
+        pack.transcript_path = write_transcript(
+            agent, list(full) if full is not None else entries, messages
+        )
     return pack
 
 
@@ -252,7 +387,8 @@ def pack_note(pack: Optional[HandoffPack]) -> str:
         else ""
     )
     where = (
-        f" The full transcript is saved at {pack.transcript_path}; open it if the request depends on something earlier."
+        f" The full transcript, with a compact log of the tools used in each turn, is saved at "
+        f"{pack.transcript_path}; open it if the request depends on something earlier."
         if pack.transcript_path
         else ""
     )

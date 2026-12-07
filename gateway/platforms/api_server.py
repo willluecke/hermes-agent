@@ -9668,6 +9668,18 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_approval_sessions[run_id] = approval_session_key
 
         event_cb = self._make_run_event_callback(run_id, loop)
+        # Every lane's tool calls pass through this callback; a compact log of
+        # them per session feeds the handoff transcript file (agent.tool_log).
+        from agent.handoff_pack import entry_text
+        from agent.tool_log import wrap_event_callback
+
+        # Only for a real session: without one the id falls back to the run's.
+        event_cb = wrap_event_callback(
+            event_cb,
+            session_id=session_id if session_id != run_id else None,
+            turn_text=entry_text(user_message),
+            run_id=run_id,
+        )
 
         def _put_event_if_active(event: Optional[Dict]) -> None:
             """Enqueue only while this run still owns live transport state."""
