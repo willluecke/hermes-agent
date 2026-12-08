@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -270,10 +271,39 @@ def _run_rsync(command: list[str], timeout_seconds: int) -> None:
         )
 
 
+_EXPIRED_SUFFIX = ".expired"
+
+
 def _prune_snapshots(project: str, keep: int) -> None:
+    """Retire snapshots beyond ``keep`` without making the turn wait.
+
+    Retiring is a rename to a hidden name (instant, and invisible to listing
+    and recovery); the bytes are removed by a background thread. Deleting a
+    pre-exclusion 3DCarParts snapshot of ~850k hard links inline took 15s of
+    every turn's startup (2026-12-07). Leftovers from an interrupted delete
+    are swept by the next prune.
+    """
+    root = _project_store(project)
     snapshots = _complete_snapshot_dirs(project)
     for snapshot_dir in snapshots[: max(0, len(snapshots) - keep)]:
-        shutil.rmtree(snapshot_dir)
+        os.replace(snapshot_dir, root / f".{snapshot_dir.name}{_EXPIRED_SUFFIX}")
+    expired = [
+        path
+        for path in root.iterdir()
+        if path.name.startswith(".")
+        and path.name.endswith(_EXPIRED_SUFFIX)
+        and path.is_dir()
+    ] if root.exists() else []
+    if not expired:
+        return
+
+    def _remove() -> None:
+        for path in expired:
+            shutil.rmtree(path, ignore_errors=True)
+
+    threading.Thread(
+        target=_remove, name=f"snapshot-prune-{project}", daemon=True
+    ).start()
 
 
 def capture_workspace_snapshot(

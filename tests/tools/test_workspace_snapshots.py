@@ -265,3 +265,61 @@ def test_exclude_dirs_config_accepts_plain_names_and_rejects_paths():
             ).exclude_dirs
             == DEFAULT_EXCLUDE_DIRS
         ), bad
+
+
+def test_pruning_does_not_make_the_turn_wait_for_deletion(snapshot_env, monkeypatch):
+    import threading
+    import time as _time
+
+    import tools.workspace_snapshots as snapshots_module
+
+    _home, workspace, _policy = snapshot_env
+    policy = WorkspaceSnapshotPolicy(enabled=True, keep_snapshots=1, timeout_seconds=30)
+    (workspace / "value.txt").write_text("0", encoding="utf-8")
+    first = _capture(workspace, policy, "turn-0")
+    assert first is not None
+
+    release = threading.Event()
+    real_rmtree = snapshots_module.shutil.rmtree
+
+    def slow_rmtree(path, *args, **kwargs):
+        release.wait(5)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(snapshots_module.shutil, "rmtree", slow_rmtree)
+    (workspace / "value.txt").write_text("1", encoding="utf-8")
+    started = _time.monotonic()
+    second = _capture(workspace, policy, "turn-1")
+    assert _time.monotonic() - started < 2  # deletion is blocked, capture is not
+    assert second is not None
+    assert [s["task_id"] for s in list_workspace_snapshots("reg-watch")] == ["turn-1"]
+    assert not Path(first.path).exists()  # retired out of recovery immediately
+
+    release.set()
+    store = Path(second.path).parent
+    for _ in range(100):
+        if not any(p.name.endswith(".expired") for p in store.iterdir()):
+            break
+        _time.sleep(0.05)
+    assert not any(p.name.endswith(".expired") for p in store.iterdir())
+
+
+def test_leftover_expired_snapshots_are_swept_by_the_next_prune(snapshot_env):
+    import time as _time
+
+    _home, workspace, _policy = snapshot_env
+    policy = WorkspaceSnapshotPolicy(enabled=True, keep_snapshots=3, timeout_seconds=30)
+    (workspace / "value.txt").write_text("0", encoding="utf-8")
+    first = _capture(workspace, policy, "turn-0")
+    store = Path(first.path).parent
+    leftover = store / ".20000101T000000.000000Z-dead.expired"
+    (leftover / "payload").mkdir(parents=True)
+    pending = store / ".20000101T000000.000000Z-live.pending"
+    pending.mkdir()
+    _capture(workspace, policy, "turn-1")
+    for _ in range(100):
+        if not leftover.exists():
+            break
+        _time.sleep(0.05)
+    assert not leftover.exists()
+    assert pending.exists()  # an in-progress capture is never swept
