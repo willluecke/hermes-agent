@@ -50,6 +50,10 @@ from agent.model_metadata import (
 
 logger = logging.getLogger(__name__)
 
+# api_modes whose CLI is handed a transcript handoff and compacts its own
+# session; Hermes never compacts their stored chat at turn start.
+CLI_OWNS_CONTEXT = frozenset({"claude_code", "antigravity_cli"})
+
 
 def compose_user_api_content(
     content: Any,
@@ -804,7 +808,20 @@ def build_turn_context(
     # the previous turn finished. The cheap gap pre-check gates the (more
     # expensive) token estimate, mirroring ``_should_run_preflight_estimate``.
     _idle_after = getattr(agent, "compression_idle_compact_after_seconds", 0)
-    if agent.compression_enabled and _idle_after > 0 and messages:
+    # The Claude Code and agy lanes are handed a transcript handoff
+    # (agent.handoff_pack), never this history, and their CLIs compact their
+    # own sessions. Hermes compacting the stored chat here does nothing for
+    # them and rewrites the chat: on 2026-12-07 a Gemini turn waited 73 s
+    # while ~960k tokens of earlier Astra history were summarized (809 -> 540
+    # stored messages), and the rewrite then cost the chat its Gemini session.
+    # Codex skips it below through its own native-compaction setting.
+    _hermes_compacts = agent.compression_enabled and getattr(agent, "api_mode", None) not in CLI_OWNS_CONTEXT
+    if not _hermes_compacts and agent.compression_enabled:
+        logger.debug(
+            "Skipping Hermes turn-start compaction for %s: the CLI gets a transcript handoff and compacts its own session",
+            getattr(agent, "api_mode", None),
+        )
+    if _hermes_compacts and _idle_after > 0 and messages:
         _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
         if _idle_gap >= _idle_after:
             _compressor = agent.context_compressor
@@ -881,7 +898,7 @@ def build_turn_context(
     _preflight_compression_blocked = False
     agent._turn_received_provider_response = False
     agent._turn_preflight_display_snapshot = None
-    if agent.compression_enabled and _should_run_preflight_estimate(
+    if _hermes_compacts and _should_run_preflight_estimate(
         messages,
         agent.context_compressor.protect_first_n,
         agent.context_compressor.protect_last_n,
