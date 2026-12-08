@@ -203,8 +203,65 @@ class TestRunConversationCodexPath:
             result = agent.run_conversation("continue")
 
         assert result["completed"] is True
-        assert order == ["Preparing a workspace recovery snapshot before Codex starts.", "snapshot", "turn"]
+        # A snapshot that finishes quickly posts no notice: a notice left on
+        # screen after a 0.05s snapshot read as the cause of a later Codex wait.
+        assert order == ["snapshot", "turn"]
         assert agent._last_workspace_snapshot == {"snapshot_id": "snap-1"}
+
+    def test_slow_workspace_snapshot_announces_itself_then_its_completion(
+        self, fake_session, monkeypatch, tmp_path
+    ):
+        import time as _time
+
+        import agent.codex_runtime as codex_runtime
+
+        workspace = tmp_path / "reg-watch"
+        workspace.mkdir()
+        order: list[str] = []
+        original_run_turn = CodexAppServerSession.run_turn
+
+        def tracked_run_turn(self, user_input: str, **kwargs):
+            order.append("turn")
+            return original_run_turn(self, user_input, **kwargs)
+
+        snapshot = SimpleNamespace(as_dict=lambda: {"snapshot_id": "snap-slow"})
+
+        def slow_snapshot(**kwargs):
+            _time.sleep(0.4)
+            order.append("snapshot")
+            return snapshot
+
+        monkeypatch.setattr(codex_runtime, "SNAPSHOT_NOTICE_DELAY_SECONDS", 0.05)
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", tracked_run_turn)
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {
+                "codex_runtime": {
+                    "workspace_snapshots": {
+                        "enabled": True,
+                        "keep_snapshots": 8,
+                        "timeout_seconds": 30,
+                    }
+                }
+            },
+        )
+        monkeypatch.setattr(
+            "tools.workspace_snapshots.capture_workspace_snapshot", slow_snapshot
+        )
+
+        agent = _make_codex_agent(status_callback=lambda kind, text: order.append(text))
+        agent.session_cwd = str(workspace)
+        agent.session_project = "reg-watch"
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("continue")
+
+        assert result["completed"] is True
+        assert order[0] == "Preparing a workspace recovery snapshot before Codex starts."
+        assert order[1] == "snapshot"
+        assert order[2].startswith("Recovery snapshot saved in 0.")
+        assert order[2].endswith("s. Starting Codex…")
+        # The completion line already says Codex is starting; no second notice.
+        assert order[3:] == ["turn"]
 
     def test_workspace_snapshot_failure_prevents_native_turn(
         self, fake_session, monkeypatch, tmp_path

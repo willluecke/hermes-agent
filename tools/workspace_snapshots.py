@@ -36,6 +36,20 @@ from hermes_constants import get_hermes_home
 
 DEFAULT_KEEP_SNAPSHOTS = 32
 DEFAULT_TIMEOUT_SECONDS = 600
+# Regenerable or agent-scratch trees skipped by every snapshot. Walking them
+# dominated snapshot time: 3DCarParts was 20 GB with 16.5 GB of agent worktree
+# copies and caches (19s per turn), RegWatch 42 GB with 39 GB of worktrees.
+# Worktree commits live in the project's git history; a Codex session whose
+# workspace IS a worktree still snapshots that worktree in full. Matched by
+# directory name at any depth.
+DEFAULT_EXCLUDE_DIRS = (
+    ".codex-worktrees",
+    ".worktrees",
+    ".cache",
+    "node_modules",
+    ".next",
+)
+_EXCLUDE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 class WorkspaceSnapshotError(RuntimeError):
@@ -55,6 +69,7 @@ class WorkspaceSnapshotPolicy:
     enabled: bool = False
     keep_snapshots: int = DEFAULT_KEEP_SNAPSHOTS
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    exclude_dirs: tuple[str, ...] = DEFAULT_EXCLUDE_DIRS
 
     @classmethod
     def from_config(cls, raw: Any) -> "WorkspaceSnapshotPolicy":
@@ -79,7 +94,26 @@ class WorkspaceSnapshotPolicy:
             timeout_seconds=_positive_int(
                 "timeout_seconds", DEFAULT_TIMEOUT_SECONDS
             ),
+            exclude_dirs=_exclude_dirs(raw.get("exclude_dirs")),
         )
+
+
+def _exclude_dirs(raw: Any) -> tuple[str, ...]:
+    """Configured directory names to skip; plain names only, never paths.
+
+    A missing or malformed list keeps the defaults rather than snapshotting
+    everything or nothing; an explicit empty list disables exclusion.
+    """
+    if raw is None or not isinstance(raw, (list, tuple)):
+        return DEFAULT_EXCLUDE_DIRS
+    names = []
+    for item in raw:
+        if not isinstance(item, str) or not _EXCLUDE_NAME.fullmatch(item):
+            return DEFAULT_EXCLUDE_DIRS
+        if item in {".", ".."}:
+            return DEFAULT_EXCLUDE_DIRS
+        names.append(item)
+    return tuple(names)
 
 
 @dataclass(frozen=True)
@@ -313,6 +347,9 @@ def capture_workspace_snapshot(
             "--one-file-system",
             "--delete",
         ]
+        # Trailing slash: match directories only, so a source file that
+        # happens to share a name is still protected.
+        command.extend(f"--exclude={name}/" for name in policy.exclude_dirs)
         if previous_dir is not None:
             command.append(f"--link-dest={previous_dir / 'payload'}")
         command.extend(["--", f"{workspace}/", f"{payload}/"])

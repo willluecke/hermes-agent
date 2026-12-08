@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tools.workspace_snapshots import (
+    DEFAULT_EXCLUDE_DIRS,
     WorkspaceSnapshotConflict,
     WorkspaceSnapshotError,
     WorkspaceSnapshotPolicy,
@@ -210,3 +211,57 @@ def test_a_workspace_containing_the_snapshot_store_is_skipped_not_failed(snapsho
         is None
     )
     assert not (hermes_home / "workspace-snapshots").exists()
+
+
+def test_scratch_and_build_directories_are_skipped_but_source_is_kept(snapshot_env):
+    _home, workspace, policy = snapshot_env
+    for rel in (
+        ".codex-worktrees/feature/app.py",
+        ".worktrees/fix/app.py",
+        ".cache/local-ci/out.log",
+        "node_modules/pkg/index.js",
+        "apps/web/node_modules/pkg/index.js",
+        "apps/web/.next/server/page.js",
+        "apps/web/src/page.tsx",
+        "src/.cache",  # a FILE that shares an excluded name stays protected
+        "src/node_modules.md",
+    ):
+        path = workspace / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel + "\n", encoding="utf-8")
+
+    record = _capture(workspace, policy, "turn-1")
+    assert record is not None
+    payload = Path(record.path) / "payload"
+
+    for kept in ("apps/web/src/page.tsx", "src/.cache", "src/node_modules.md"):
+        assert (payload / kept).read_text(encoding="utf-8") == kept + "\n"
+    for skipped in (
+        ".codex-worktrees",
+        ".worktrees",
+        ".cache",
+        "node_modules",
+        "apps/web/node_modules",
+        "apps/web/.next",
+    ):
+        assert not (payload / skipped).exists(), skipped
+
+
+def test_exclude_dirs_config_accepts_plain_names_and_rejects_paths():
+    assert (
+        WorkspaceSnapshotPolicy.from_config({"enabled": True}).exclude_dirs
+        == DEFAULT_EXCLUDE_DIRS
+    )
+    assert WorkspaceSnapshotPolicy.from_config(
+        {"enabled": True, "exclude_dirs": ["dist", ".turbo"]}
+    ).exclude_dirs == ("dist", ".turbo")
+    assert WorkspaceSnapshotPolicy.from_config(
+        {"enabled": True, "exclude_dirs": []}
+    ).exclude_dirs == ()
+    for bad in (["../src"], ["a/b"], [".."], [3], "node_modules"):
+        assert (
+            WorkspaceSnapshotPolicy.from_config(
+                {"enabled": True, "exclude_dirs": bad}
+            ).exclude_dirs
+            == DEFAULT_EXCLUDE_DIRS
+        ), bad

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -36,6 +37,66 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.codex_coordination import COORDINATION_ITEM_TYPES, coordination_item
 
 logger = logging.getLogger(__name__)
+
+# Startup notices appear only when a blocking step is actually slow. A notice
+# posted before a step that finishes in milliseconds stays on screen as the
+# last line and reads as the cause of whatever wait follows it (2026-12-07:
+# a 0.05s Talos snapshot left "Preparing a workspace recovery snapshot"
+# showing while Codex itself was starting).
+SNAPSHOT_NOTICE_DELAY_SECONDS = 2.0
+CODEX_START_NOTICE_DELAY_SECONDS = 3.0
+SNAPSHOT_NOTICE = "Preparing a workspace recovery snapshot before Codex starts."
+CODEX_START_NOTICE = "Starting Codex…"
+
+
+def _format_seconds(seconds: float) -> str:
+    return f"{seconds:.1f}s" if seconds < 10 else f"{seconds:.0f}s"
+
+
+class _SlowStepNotice:
+    """Post ``text`` as a status line only if the wrapped step outlasts ``delay``.
+
+    The timer thread and the step's exit share a lock, so the notice is never
+    posted after the step has finished, and a caller that reads ``fired``
+    after the block knows whether its follow-up line belongs on screen.
+    """
+
+    def __init__(self, agent: Any, delay: Optional[float], text: str) -> None:
+        self._agent = agent
+        self._delay = delay
+        self._text = text
+        self._lock = threading.Lock()
+        self._done = False
+        self._timer: Optional[threading.Timer] = None
+        self._started = 0.0
+        self.fired = False
+        self.elapsed = 0.0
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self.fired = True
+            # Status delivery only schedules the event (thread-safe and
+            # non-blocking), so posting under the lock keeps the order
+            # "notice" before any completion line the caller adds.
+            self._agent._emit_status(self._text)
+
+    def __enter__(self) -> "_SlowStepNotice":
+        self._started = time.monotonic()
+        if self._delay is not None:
+            self._timer = threading.Timer(self._delay, self._fire)
+            self._timer.daemon = True
+            self._timer.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        with self._lock:
+            self._done = True
+        if self._timer is not None:
+            self._timer.cancel()
+        self.elapsed = time.monotonic() - self._started
+        return False
 
 
 _CODEX_APP_SERVER_THREAD_ID_KEY = "_codex_app_server_thread_id"
@@ -2056,16 +2117,45 @@ def run_codex_app_server_turn(
         # This runs for every turn, including turns that reuse a warm app-server
         # session, so files created by an earlier turn are protected too.
         snapshot = None
+        start_announced = False
         if not bool(getattr(agent, "read_only", False)):
-            if getattr(agent._codex_session, "workspace_snapshot_enabled", False):
-                agent._emit_status("Preparing a workspace recovery snapshot before Codex starts.")
-            snapshot = agent._codex_session.capture_workspace_snapshot(
-                str(effective_task_id or "")
+            snapshot_notice = _SlowStepNotice(
+                agent,
+                SNAPSHOT_NOTICE_DELAY_SECONDS
+                if getattr(agent._codex_session, "workspace_snapshot_enabled", False)
+                else None,
+                SNAPSHOT_NOTICE,
             )
+            with snapshot_notice:
+                snapshot = agent._codex_session.capture_workspace_snapshot(
+                    str(effective_task_id or "")
+                )
+            if snapshot_notice.fired:
+                # Replace the waiting line on screen: the snapshot is done,
+                # and anything slow from here on is Codex, not the snapshot.
+                if snapshot is not None:
+                    agent._emit_status(
+                        "Recovery snapshot saved in "
+                        f"{_format_seconds(snapshot_notice.elapsed)}. {CODEX_START_NOTICE}"
+                    )
+                else:
+                    agent._emit_status(CODEX_START_NOTICE)
+                start_announced = True
         if snapshot is not None:
             agent._last_workspace_snapshot = snapshot.as_dict()
 
-        thread_id = agent._codex_session.ensure_started()
+        with _SlowStepNotice(
+            agent,
+            None if start_announced else CODEX_START_NOTICE_DELAY_SECONDS,
+            CODEX_START_NOTICE,
+        ) as start_notice:
+            thread_id = agent._codex_session.ensure_started()
+        if start_notice.fired:
+            logger.info(
+                "Codex start took %s (session=%s)",
+                _format_seconds(start_notice.elapsed),
+                getattr(agent, "session_id", ""),
+            )
         if created_codex_session and not getattr(
             agent._codex_session, "_resumed_existing_thread", False
         ):
