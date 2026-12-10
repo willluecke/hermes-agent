@@ -137,6 +137,9 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "talos",
     "hermes_conversation",
     "steward_jobs",
+    # Free public TikTok data through Monid; the key stays in this process
+    # (loaded from ~/.hermes/.env), never in the CLI's shell.
+    "tiktok",
     # Opt-in planned builds and audits (2026-11-27): a chat agent starts one
     # only when Will asks for the feature pipeline by name; the root card's
     # Opus orchestrator (a kanban worker) drives it.
@@ -190,6 +193,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "model_consult",
         "web_search",
         "web_extract",
+        "tiktok",
         "vision_analyze",
         "skill_view",
         "skills_list",

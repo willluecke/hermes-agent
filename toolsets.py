@@ -62,6 +62,9 @@ _HERMES_CORE_TOOLS = [
     # Planning & memory
     "todo", "memory", "decision_log", "model_consult", "talos", "hermes_conversation",
     "feature_pipeline",
+    # Free public TikTok data through Monid (tools/tiktok_tool.py); hidden
+    # until MONID_API_KEY is set.
+    "tiktok",
     # NOTE: the desktop Project tools (project_list/create/switch) are
     # deliberately NOT here. They only make sense where a GUI can follow the
     # move, so they live in the `project` toolset and are enabled solely by the
@@ -325,6 +328,12 @@ TOOLSETS = {
         "includes": []
     },
 
+    "tiktok": {
+        "description": "Free public TikTok data through Monid: search, profiles, account videos, comments, transcripts",
+        "tools": ["tiktok"],
+        "includes": []
+    },
+
     "project": {
         "description": "Desktop Projects — create/switch named workspaces (GUI sessions only)",
         "tools": ["project_list", "project_create", "project_switch"],
@@ -553,6 +562,7 @@ TOOLSETS = {
             # Planning, memory and durable decisions
             "todo", "memory", "decision_log", "model_consult", "talos", "hermes_conversation",
             "feature_pipeline",
+            "tiktok",
             # Session history search
             "session_search",
             # Local time lookup
