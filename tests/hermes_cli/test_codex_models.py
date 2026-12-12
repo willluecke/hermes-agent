@@ -84,6 +84,29 @@ def test_gpt6_1_sol_family_is_client_gated_like_astra(monkeypatch):
     assert model_ids[:4] == ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra"], "surfaced once the installed app-server confirms them"
 
 
+def test_gpt6_3_astra_is_client_gated_like_the_other_gpt6_models(monkeypatch):
+    """GPT-6.3 Astra (2026-12-12) first appeared in the Codex 0.177.4 catalog:
+    the account may list it before the installed app-server can run it."""
+    monkeypatch.setattr(
+        "hermes_cli.codex_models._fetch_models_from_api",
+        lambda access_token: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.6-sol"],
+    )
+    monkeypatch.setattr(
+        "hermes_cli.codex_models._read_cache_models",
+        lambda codex_home: ["gpt-6.2-astra", "gpt-5.6-sol"],
+    )
+    model_ids = get_codex_model_ids(access_token="codex-access-token")
+    assert "gpt-6.3-astra" not in model_ids, "an older app-server cannot run it"
+    assert "gpt-6.2-astra" in model_ids
+
+    monkeypatch.setattr(
+        "hermes_cli.codex_models._read_cache_models",
+        lambda codex_home: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-5.6-sol"],
+    )
+    model_ids = get_codex_model_ids(access_token="codex-access-token")
+    assert model_ids[0] == "gpt-6.3-astra", "surfaced once the installed app-server confirms it"
+
+
 def test_app_server_catalog_refreshes_after_cli_upgrade(monkeypatch):
     monkeypatch.setattr(
         "hermes_cli.codex_models._read_cache_catalog",

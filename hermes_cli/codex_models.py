@@ -72,7 +72,11 @@ _FORWARD_COMPAT_TEMPLATE_MODELS: List[tuple[str, tuple[str, ...]]] = [
 # supported when using Codex with a ChatGPT account" for them (2026-10-02).
 # GPT-6.2 Astra and Sol (released 2026-11-17) are served only to Codex 0.170+;
 # 0.160 got "not supported when using Codex with a ChatGPT account" (2026-11-18).
-_LOCAL_CATALOG_REQUIRED_MODELS = {"gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"}
+# GPT-6.3 Astra (2026-12-12) first appeared in the catalog of Codex 0.177.4.
+_LOCAL_CATALOG_REQUIRED_MODELS = {
+    "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol",
+    "gpt-6.3-astra",
+}
 
 
 def _add_forward_compat_models(model_ids: List[str]) -> List[str]:
